@@ -1,6 +1,36 @@
 BeforeAll {
     Import-Module $PSScriptRoot/../../*.psd1 -Force
     $Temp = [IO.Path]::GetTempPath()
+
+    # Each test gets its own directory and runs from inside it, so "the current
+    # directory" in the destination rules is unambiguous
+    function New-Sandbox
+    {
+        $dir = Join-Path ([IO.Path]::GetTempPath()) "ee-$([guid]::NewGuid().ToString('N'))"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $dir
+    }
+
+    function New-TestZip
+    {
+        param ([string]$ZipPath, [hashtable]$Entries)
+        # [IO.File] resolves relative paths against .NET's cwd, not $PWD
+        if (-not [IO.Path]::IsPathRooted($ZipPath))
+        {
+            $ZipPath = Join-Path $PWD.ProviderPath $ZipPath
+        }
+        $stream = [IO.File]::Open($ZipPath, [IO.FileMode]::Create)
+        $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
+        foreach ($key in $Entries.Keys)
+        {
+            $entry = $zip.CreateEntry($key)
+            $writer = [IO.StreamWriter]::new($entry.Open())
+            $writer.Write($Entries[$key])
+            $writer.Dispose()
+        }
+        $zip.Dispose()
+        $stream.Dispose()
+    }
 }
 
 Describe 'Open all archive types' {
@@ -25,12 +55,150 @@ Describe 'Open all archive types' {
         $archiveFullPath = [IO.Path]::Join($Temp, $ArchiveName)
         $archiveBytes = [convert]::FromBase64String($Base64FileContent)
         [IO.File]::WriteAllBytes($archiveFullPath, $archiveBytes)
-        Get-ChildItem $Temp/$ArchiveName | Expand-Everything -Destination $Temp
+        Get-ChildItem $Temp/$ArchiveName | Expand-Everything -Destination $Temp -Force
 
         $extractedFullPath = [IO.Path]::Join($Temp, $Filename)
         Test-Path $extractedFullPath | Should -BeTrue
         Get-Content $extractedFullPath | Should -BeExactly $ExpectedFilenameContents
 
         Remove-Item $archiveFullPath, $extractedFullPath
+    }
+}
+
+Describe 'Expand-Everything destination rules' {
+    BeforeEach {
+        $script:Sandbox = New-Sandbox
+        $script:Origin = $PWD
+        Set-Location $script:Sandbox
+    }
+    AfterEach {
+        Set-Location $script:Origin
+        Remove-Item $script:Sandbox -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'extracts a lone root file into the current directory' {
+        New-TestZip -ZipPath 'solo.zip' -Entries @{ 'only.txt' = 'alone' }
+        Get-ChildItem solo.zip | Expand-Everything
+        Join-Path $script:Sandbox 'only.txt' | Should -Exist
+        Get-Content (Join-Path $script:Sandbox 'only.txt') | Should -BeExactly 'alone'
+    }
+
+    It 'keeps the archive own top-level folder' {
+        New-TestZip -ZipPath 'owned.zip' -Entries @{ 'top/a.txt' = 'a'; 'top/b.txt' = 'b' }
+        Get-ChildItem owned.zip | Expand-Everything
+        Join-Path $script:Sandbox 'top/a.txt' | Should -Exist
+        Join-Path $script:Sandbox 'top/b.txt' | Should -Exist
+    }
+
+    It 'creates a directory named after the archive for loose root entries' {
+        New-TestZip -ZipPath 'loose.zip' -Entries @{ 'a.txt' = 'a'; 'b.txt' = 'b' }
+        Get-ChildItem loose.zip | Expand-Everything
+        Join-Path $script:Sandbox 'loose/a.txt' | Should -Exist
+        Join-Path $script:Sandbox 'loose/b.txt' | Should -Exist
+    }
+
+    It 'strips both parts of a .tar.gz name, not just .gz' {
+        InModuleScope DotCore {
+            Get-ArchiveBaseName 'data.tar.gz' | Should -BeExactly 'data'
+            Get-ArchiveBaseName 'data.tgz' | Should -BeExactly 'data'
+            Get-ArchiveBaseName 'data.tar.bz2' | Should -BeExactly 'data'
+            Get-ArchiveBaseName 'data.zip' | Should -BeExactly 'data'
+        }
+    }
+
+    It 'uses -Destination unconditionally regardless of contents' {
+        New-TestZip -ZipPath 'loose.zip' -Entries @{ 'a.txt' = 'a'; 'b.txt' = 'b' }
+        Get-ChildItem loose.zip | Expand-Everything -Destination 'chosen'
+        Join-Path $script:Sandbox 'chosen/a.txt' | Should -Exist
+        Join-Path $script:Sandbox 'loose' | Should -Not -Exist
+    }
+
+    It 'resolves a relative -Destination against PWD, not the .NET working directory' {
+        New-TestZip -ZipPath 'rel.zip' -Entries @{ 'only.txt' = 'here' }
+        Get-ChildItem rel.zip | Expand-Everything -Destination '.'
+        Join-Path $script:Sandbox 'only.txt' | Should -Exist
+        Join-Path ([Environment]::CurrentDirectory) 'only.txt' | Should -Not -Exist
+    }
+}
+
+Describe 'Expand-Everything overwrite protection' {
+    BeforeEach {
+        $script:Sandbox = New-Sandbox
+        $script:Origin = $PWD
+        Set-Location $script:Sandbox
+    }
+    AfterEach {
+        Set-Location $script:Origin
+        Remove-Item $script:Sandbox -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'refuses to overwrite an existing file without -Force' {
+        New-TestZip -ZipPath 'solo.zip' -Entries @{ 'only.txt' = 'fresh' }
+        Set-Content -Path 'only.txt' -Value 'original' -NoNewline
+        { Get-ChildItem solo.zip | Expand-Everything -ErrorAction Stop } | Should -Throw -ExpectedMessage '*already exist*'
+        Get-Content 'only.txt' | Should -BeExactly 'original'
+    }
+
+    It 'overwrites when -Force is supplied' {
+        New-TestZip -ZipPath 'solo.zip' -Entries @{ 'only.txt' = 'fresh' }
+        Set-Content -Path 'only.txt' -Value 'original' -NoNewline
+        Get-ChildItem solo.zip | Expand-Everything -Force
+        Get-Content 'only.txt' | Should -BeExactly 'fresh'
+    }
+
+    It 'writes nothing at all when one file of many collides' {
+        New-TestZip -ZipPath 'multi.zip' -Entries @{ 'a.txt' = 'a'; 'b.txt' = 'b'; 'c.txt' = 'c' }
+        New-Item -ItemType Directory -Path 'multi' | Out-Null
+        Set-Content -Path 'multi/b.txt' -Value 'keep' -NoNewline
+        Get-ChildItem multi.zip | Expand-Everything -ErrorAction SilentlyContinue
+        Join-Path $script:Sandbox 'multi/a.txt' | Should -Not -Exist
+        Join-Path $script:Sandbox 'multi/c.txt' | Should -Not -Exist
+        Get-Content 'multi/b.txt' | Should -BeExactly 'keep'
+    }
+}
+
+Describe 'Expand-Everything safety and listing' {
+    BeforeEach {
+        $script:Sandbox = New-Sandbox
+        $script:Origin = $PWD
+        Set-Location $script:Sandbox
+    }
+    AfterEach {
+        Set-Location $script:Origin
+        Remove-Item $script:Sandbox -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    It 'refuses an entry that escapes the destination' {
+        New-TestZip -ZipPath 'evil.zip' -Entries @{ '../evil.txt' = 'pwned'; 'fine.txt' = 'ok' }
+        Get-ChildItem evil.zip | Expand-Everything -Destination 'out' -ErrorAction SilentlyContinue
+        Join-Path (Split-Path $script:Sandbox -Parent) 'evil.txt' | Should -Not -Exist
+        Join-Path $script:Sandbox 'out/fine.txt' | Should -Not -Exist
+    }
+
+    It '-List reports entries and extracts nothing' {
+        New-TestZip -ZipPath 'listing.zip' -Entries @{ 'a.txt' = 'aaa'; 'dir/b.txt' = 'bb' }
+        $entries = Get-ChildItem listing.zip | Expand-Everything -List
+        @($entries).Count | Should -Be 2
+        ($entries | ForEach-Object Key) | Should -Contain 'a.txt'
+        ($entries | Where-Object Key -eq 'a.txt').Size | Should -Be 3
+        Join-Path $script:Sandbox 'a.txt' | Should -Not -Exist
+        Join-Path $script:Sandbox 'listing' | Should -Not -Exist
+    }
+
+    It 'works through the unpack alias' {
+        New-TestZip -ZipPath 'aliased.zip' -Entries @{ 'only.txt' = 'via alias' }
+        Get-ChildItem aliased.zip | unpack
+        Get-Content (Join-Path $script:Sandbox 'only.txt') | Should -BeExactly 'via alias'
+    }
+
+    It 'accepts a positional path without the pipeline' {
+        New-TestZip -ZipPath 'positional.zip' -Entries @{ 'only.txt' = 'direct' }
+        unpack './positional.zip'
+        Get-Content (Join-Path $script:Sandbox 'only.txt') | Should -BeExactly 'direct'
+    }
+
+    It 'reports a missing archive without throwing' {
+        { Expand-Everything -Path 'no-such-archive.zip' -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage '*not found*'
     }
 }

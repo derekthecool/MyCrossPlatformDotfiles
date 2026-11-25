@@ -21,6 +21,7 @@
         'so'
         'wbo'
         'Where-BetterObject'
+        'unpack'
     )
     FunctionsToExport  = @(
         'Join-Item'
