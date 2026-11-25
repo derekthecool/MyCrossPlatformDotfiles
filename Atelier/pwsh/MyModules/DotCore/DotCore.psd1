@@ -18,6 +18,9 @@
         'ConvertFrom-64'
         'psed'
         'ec'
+        'so'
+        'wbo'
+        'Where-BetterObject'
     )
     FunctionsToExport  = @(
         'Join-Item'
@@ -30,5 +33,6 @@
         'Watch-FileChange'
         'Convert-FileToHexString'
         'Get-BytesToSize'
+        'Search-Object'
     )
 }
