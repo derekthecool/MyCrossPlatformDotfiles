@@ -17,7 +17,7 @@ function Read-ArchiveEntry
     $stream = [IO.File]::OpenRead($LiteralArchivePath)
     try
     {
-        $reader = [SharpCompress.Readers.ReaderFactory]::Open($stream)
+        $reader = [SharpCompress.Readers.ReaderFactory]::OpenReader($stream)
         try
         {
             while ($reader.MoveToNextEntry())
@@ -183,7 +183,7 @@ function Expand-Everything
             $stream = [IO.File]::OpenRead($archive)
             try
             {
-                $reader = [SharpCompress.Readers.ReaderFactory]::Open($stream)
+                $reader = [SharpCompress.Readers.ReaderFactory]::OpenReader($stream)
                 try
                 {
                     while ($reader.MoveToNextEntry())
