@@ -1,3 +1,18 @@
+function Open-ArchiveReader
+{
+    [CmdletBinding()]
+    param ([IO.Stream]$Stream)
+    # 0.50 renamed ReaderFactory.Open to OpenReader. A session that loaded the older
+    # assembly keeps it for its lifetime, so accept whichever name is actually there.
+    if ([SharpCompress.Readers.ReaderFactory].GetMethods().Name -contains 'OpenReader')
+    {
+        [SharpCompress.Readers.ReaderFactory]::OpenReader($Stream)
+    } else
+    {
+        [SharpCompress.Readers.ReaderFactory]::Open($Stream)
+    }
+}
+
 function Get-ArchiveBaseName
 {
     [CmdletBinding()]
@@ -17,7 +32,7 @@ function Read-ArchiveEntry
     $stream = [IO.File]::OpenRead($LiteralArchivePath)
     try
     {
-        $reader = [SharpCompress.Readers.ReaderFactory]::OpenReader($stream)
+        $reader = Open-ArchiveReader -Stream $stream
         try
         {
             while ($reader.MoveToNextEntry())
@@ -26,6 +41,7 @@ function Read-ArchiveEntry
                 # A bare .gz carries no entry name; fall back to the archive's own
                 $key = if ($entry.Key) { $entry.Key } else { Get-ArchiveBaseName $LiteralArchivePath }
                 [pscustomobject]@{
+                    PSTypeName       = 'DotCore.ArchiveEntry'
                     Archive          = $LiteralArchivePath
                     Key              = $key
                     Size             = $entry.Size
@@ -44,6 +60,47 @@ function Read-ArchiveEntry
         # Tolerated double dispose: SharpCompress 0.49+ defaults LeaveStreamOpen to false
         $stream.Dispose()
     }
+}
+
+function Get-ArchiveListing
+{
+    [CmdletBinding()]
+    param ([string]$LiteralArchivePath)
+    # The random-access API reads the central directory, so sizes are right even for a
+    # streamed archive whose local headers carry zeros. It cannot open a layered format
+    # such as .tar.gz, so fall back to the forward-only reader.
+    $listed = $null
+    try
+    {
+        $archive = [SharpCompress.Archives.ArchiveFactory]::OpenArchive($LiteralArchivePath)
+        try
+        {
+            $listed = @(
+                foreach ($entry in $archive.Entries)
+                {
+                    $key = if ($entry.Key) { $entry.Key } else { Get-ArchiveBaseName $LiteralArchivePath }
+                    [pscustomobject]@{
+                        PSTypeName       = 'DotCore.ArchiveEntry'
+                        Archive          = $LiteralArchivePath
+                        Key              = $key
+                        Size             = $entry.Size
+                        CompressedSize   = $entry.CompressedSize
+                        IsDirectory      = $entry.IsDirectory
+                        LastModifiedTime = $entry.LastModifiedTime
+                        Crc              = $entry.Crc
+                    }
+                }
+            )
+        } finally
+        {
+            $archive.Dispose()
+        }
+    } catch
+    {
+        $listed = $null
+    }
+    if ($null -ne $listed) { return $listed }
+    Read-ArchiveEntry -LiteralArchivePath $LiteralArchivePath
 }
 
 <#
@@ -104,18 +161,25 @@ function Expand-Everything
             return
         }
 
+        # Listing returns before the planning read, so -List opens the archive once
+        if ($List)
+        {
+            try
+            {
+                Get-ArchiveListing -LiteralArchivePath $archive
+            } catch
+            {
+                Write-Error "Failed to read '$Path': $_"
+            }
+            return
+        }
+
         try
         {
             $entries = @(Read-ArchiveEntry -LiteralArchivePath $archive)
         } catch
         {
             Write-Error "Failed to read '$Path': $_"
-            return
-        }
-
-        if ($List)
-        {
-            $entries
             return
         }
 
@@ -183,7 +247,7 @@ function Expand-Everything
             $stream = [IO.File]::OpenRead($archive)
             try
             {
-                $reader = [SharpCompress.Readers.ReaderFactory]::OpenReader($stream)
+                $reader = Open-ArchiveReader -Stream $stream
                 try
                 {
                     while ($reader.MoveToNextEntry())
@@ -219,3 +283,7 @@ function Expand-Everything
         }
     }
 }
+
+# Archive is the same on every row, so keep it reachable but out of the default table
+Update-TypeData -TypeName 'DotCore.ArchiveEntry' -Force `
+    -DefaultDisplayPropertySet Key, Size, CompressedSize, LastModifiedTime

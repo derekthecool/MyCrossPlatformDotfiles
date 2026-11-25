@@ -31,6 +31,49 @@ BeforeAll {
         $zip.Dispose()
         $stream.Dispose()
     }
+
+    # A zip written to a non-seekable stream stores sizes in a trailing data
+    # descriptor, leaving zeros in the local headers. Real tooling produces these.
+    function New-StreamedZip
+    {
+        param ([string]$ZipPath, [hashtable]$Entries)
+        if (-not [IO.Path]::IsPathRooted($ZipPath))
+        {
+            $ZipPath = Join-Path $PWD.ProviderPath $ZipPath
+        }
+        if (-not ('NonSeekableWrite' -as [type]))
+        {
+            Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+public class NonSeekableWrite : Stream {
+    private readonly Stream _inner;
+    public NonSeekableWrite(Stream inner) { _inner = inner; }
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override void Flush() { _inner.Flush(); }
+    public override int Read(byte[] b, int o, int c) => throw new NotSupportedException();
+    public override long Seek(long o, SeekOrigin s) => throw new NotSupportedException();
+    public override void SetLength(long v) => throw new NotSupportedException();
+    public override void Write(byte[] b, int o, int c) { _inner.Write(b, o, c); }
+}
+'@
+        }
+        $fs = [IO.File]::Open($ZipPath, [IO.FileMode]::Create)
+        $ns = [NonSeekableWrite]::new($fs)
+        $zip = [IO.Compression.ZipArchive]::new($ns, [IO.Compression.ZipArchiveMode]::Create)
+        foreach ($key in $Entries.Keys)
+        {
+            $entry = $zip.CreateEntry($key)
+            $writer = [IO.StreamWriter]::new($entry.Open())
+            $writer.Write($Entries[$key])
+            $writer.Dispose()
+        }
+        $zip.Dispose(); $ns.Dispose(); $fs.Dispose()
+    }
 }
 
 Describe 'Open all archive types' {
@@ -183,6 +226,33 @@ Describe 'Expand-Everything safety and listing' {
         ($entries | Where-Object Key -eq 'a.txt').Size | Should -Be 3
         Join-Path $script:Sandbox 'a.txt' | Should -Not -Exist
         Join-Path $script:Sandbox 'listing' | Should -Not -Exist
+    }
+
+    It 'reports real sizes for a streamed zip whose local headers hold zeros' {
+        New-StreamedZip -ZipPath 'streamed.zip' -Entries @{ 'big.txt' = ('x' * 500); 'small.txt' = 'hi' }
+        $entries = Get-ChildItem streamed.zip | Expand-Everything -List
+        ($entries | Where-Object Key -eq 'big.txt').Size | Should -Be 500
+        ($entries | Where-Object Key -eq 'small.txt').Size | Should -Be 2
+        ($entries | Where-Object Key -eq 'big.txt').CompressedSize | Should -BeGreaterThan 0
+    }
+
+    It 'still lists a .tar.gz, which the random-access API cannot open' {
+        $b64 = 'H4sIACdyemkAAytJLS7RK6koYaAhMDAwMDMzUwDRQIBOGxgYGhgrGJoaGpuZmBsaGJkoAAXMTUwZFAxo6SgYKC0uSSwCOoVSc9A9N0RASEZmsUJiUXJGZlmqQkllQaoCkF9cWlCQX1SSmqJQkp+vkIgX8HINtBdGwSgYBaNgFJABAP1m/PoACAAA'
+        [IO.File]::WriteAllBytes((Join-Path $PWD.ProviderPath 'test.tar.gz'), [convert]::FromBase64String($b64))
+        $entries = Get-ChildItem test.tar.gz | Expand-Everything -List
+        @($entries).Count | Should -Be 1
+        $entries.Key | Should -BeExactly 'test.txt'
+        $entries.Size | Should -Be 67
+    }
+
+    It 'keeps the repeated archive path out of the default view' {
+        New-TestZip -ZipPath 'view.zip' -Entries @{ 'a.txt' = 'aaa' }
+        $entry = Get-ChildItem view.zip | Expand-Everything -List
+        $entry.PSObject.TypeNames | Should -Contain 'DotCore.ArchiveEntry'
+        $shown = $entry.PSStandardMembers.DefaultDisplayPropertySet.ReferencedPropertyNames
+        $shown | Should -Be @('Key', 'Size', 'CompressedSize', 'LastModifiedTime')
+        # still reachable, just not displayed
+        $entry.Archive | Should -Match 'view\.zip$'
     }
 
     It 'works through the unpack alias' {
