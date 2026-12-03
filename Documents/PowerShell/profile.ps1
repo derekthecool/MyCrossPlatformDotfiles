@@ -115,7 +115,84 @@ $PSStyle.Progress.UseOSCIndicator = $true
 # Set-PSReadLineKeyHandler -Chord Ctrl+w -Function YankNthArg
 Set-PSReadLineKeyHandler -Chord Ctrl+u -Function PreviousHistory
 Set-PSReadLineKeyHandler -Chord Ctrl+d -Function NextHistory
-Set-PSReadLineKeyHandler -Chord × -Function DeleteEndOfBuffer
+
+# × clears the whole line in both Vi modes (undoable with u) and always lands in insert mode
+$clearLineHandler = @{
+    Chord            = '×'
+    BriefDescription = 'ClearLineToInsert'
+    LongDescription  = 'Clear the entire line and return to Vi insert mode'
+    ScriptBlock      = {
+        $line = $null
+        $cursor = $null
+        [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
+        if ($line.Length -gt 0)
+        {
+            [Microsoft.PowerShell.PSConsoleReadLine]::Replace(0, $line.Length, '')
+        }
+        if ([Microsoft.PowerShell.PSConsoleReadLine]::InViCommandMode())
+        {
+            [Microsoft.PowerShell.PSConsoleReadLine]::ViInsertMode()
+        }
+    }
+}
+Set-PSReadLineKeyHandler @clearLineHandler -ViMode Insert
+Set-PSReadLineKeyHandler @clearLineHandler -ViMode Command
+
+# § / Ctrl+Shift+Backspace pops the last pipeline stage: deletes from the last `|` before the cursor
+# (plus the whitespace before it) up to the cursor. Uses parser tokens, so pipes inside strings,
+# `-split '|'` and `||` are ignored, and only pipes at the cursor's own nesting level count.
+$popPipeSegmentHandler = @{
+    BriefDescription = 'PopPipeSegment'
+    LongDescription  = 'Delete from the cursor back to the last pipe, popping off the last pipeline stage'
+    ScriptBlock      = {
+        $ast = $null
+        $tokens = $null
+        $parseErrors = $null
+        $cursor = $null
+        [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$ast, [ref]$tokens, [ref]$parseErrors, [ref]$cursor)
+        $line = $ast.Extent.Text
+
+        # In command mode the cursor sits on a character; include it
+        $end = $cursor
+        if ([Microsoft.PowerShell.PSConsoleReadLine]::InViCommandMode() -and $end -lt $line.Length)
+        {
+            $end++
+        }
+
+        $openers = 'LCurly', 'LParen', 'AtParen', 'DollarParen', 'AtCurly', 'LBracket'
+        $closers = 'RCurly', 'RParen', 'RBracket'
+        $depth = 0
+        $pipe = $null
+        for ($i = $tokens.Count - 1; $i -ge 0; $i--)
+        {
+            $token = $tokens[$i]
+            if ($token.Extent.StartOffset -ge $end) { continue }
+            $kind = $token.Kind.ToString()
+            if ($closers -contains $kind) { $depth++ }
+            elseif ($openers -contains $kind)
+            {
+                if ($depth -eq 0) { break }   # left the enclosing group without finding a pipe
+                $depth--
+            }
+            elseif ($kind -eq 'Pipe' -and $depth -eq 0) { $pipe = $token; break }
+        }
+
+        if (-not $pipe)
+        {
+            [Microsoft.PowerShell.PSConsoleReadLine]::Ding()
+            return
+        }
+
+        $start = $pipe.Extent.StartOffset
+        while ($start -gt 0 -and [char]::IsWhiteSpace($line[$start - 1])) { $start-- }
+        [Microsoft.PowerShell.PSConsoleReadLine]::Replace($start, $end - $start, '')
+    }
+}
+foreach ($chord in '§', 'Ctrl+Shift+Backspace')
+{
+    Set-PSReadLineKeyHandler @popPipeSegmentHandler -Chord $chord -ViMode Insert
+    Set-PSReadLineKeyHandler @popPipeSegmentHandler -Chord $chord -ViMode Command
+}
 # Somehow Ctrl+Alt+H  == Backspace. Does not seem to work in a neovim terminal
 Set-PSReadLineKeyHandler -Chord Ctrl+Alt+H -Function BackwardDeleteWord
 Set-PSReadLineKeyHandler -Chord Ctrl+Shift+y -ScriptBlock {
