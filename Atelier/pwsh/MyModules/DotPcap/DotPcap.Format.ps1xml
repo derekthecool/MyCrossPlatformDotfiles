@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Configuration>
+  <ViewDefinitions>
+    <View>
+      <Name>DotPcap.Packet</Name>
+      <ViewSelectedBy>
+        <TypeName>DotPcap.Packet</TypeName>
+      </ViewSelectedBy>
+      <TableControl>
+        <TableHeaders>
+          <TableColumnHeader><Label>No.</Label><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Time (UTC)</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Source</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Destination</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Protocol</Label></TableColumnHeader>
+          <TableColumnHeader><Label>Length</Label><Alignment>Right</Alignment></TableColumnHeader>
+          <TableColumnHeader><Label>Info</Label></TableColumnHeader>
+        </TableHeaders>
+        <TableRowEntries>
+          <TableRowEntry>
+            <TableColumnItems>
+              <TableColumnItem><PropertyName>Number</PropertyName></TableColumnItem>
+              <TableColumnItem><ScriptBlock>if ($_.Time) { $_.Time.ToString('yyyy-MM-dd HH:mm:ss.ffffff') }</ScriptBlock></TableColumnItem>
+              <TableColumnItem><PropertyName>Source</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Destination</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Protocol</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Length</PropertyName></TableColumnItem>
+              <TableColumnItem><PropertyName>Info</PropertyName></TableColumnItem>
+            </TableColumnItems>
+          </TableRowEntry>
+        </TableRowEntries>
+      </TableControl>
+    </View>
+  </ViewDefinitions>
+</Configuration>

@@ -1,44 +1,209 @@
 <#
     .SYNOPSIS
-    pcap/pcapng packet analysis helper
+    Stream dissected packets from a pcap/pcapng file as PowerShell objects
 
     .DESCRIPTION
-    Use tshark to parse pcap files as json, then verse to rich powershell objects
+    Runs tshark -T json and parses its output one packet at a time, emitting each
+    packet as soon as tshark prints it. Memory stays flat, and a downstream
+    Select-Object -First stops tshark early. Field names lose their protocol prefix
+    (ip.src -> src) under each protocol layer in Data.
 
     .PARAMETER Path
     Path to the input pcap/pcapng file
 
+    .PARAMETER DisplayFilter
+    tshark display filter (-Y), e.g. 'mqtt' or 'ip.addr == 10.0.0.1'
+
+    .PARAMETER First
+    Stop after this many packets (tshark -c)
+
+    .PARAMETER Protocol
+    Only include these protocols' fields in Data (tshark -J). frame is always included.
+
+    .PARAMETER DecodeAs
+    tshark decode-as rules (-d), e.g. 'tcp.port==1886-1888,mqtt'
+
+    .PARAMETER TsharkArgument
+    Extra arguments passed to tshark unchanged
+
     .EXAMPLE
-    PS> Add-Extension -name "File"
+    PS> Read-Pcap .\capture.pcap -DisplayFilter sip -Protocol sip | Select-Object -First 10
+
+    .EXAMPLE
+    PS> Get-ChildItem *.pcap | Read-Pcap -DecodeAs 'tcp.port==1886-1888,mqtt' | Group-Object HighestProtocol
 #>
 function Read-Pcap
 {
+    [CmdletBinding()]
     param (
-        [Parameter(Mandatory = $true, ValueFromPipeline = $true, Position = 0)]
-        [ValidateScript({ Test-Path -Path $_ -PathType Leaf })]
-        [string]$Path
+        [Parameter(Mandatory, ValueFromPipeline, ValueFromPipelineByPropertyName, Position = 0)]
+        [Alias('FullName', 'LiteralPath')]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+        [string]$Path,
+
+        [string]$DisplayFilter,
+
+        [ValidateRange(1, [int]::MaxValue)]
+        [int]$First,
+
+        [string[]]$Protocol,
+
+        [string[]]$DecodeAs,
+
+        [string[]]$TsharkArgument
     )
+
+    begin
+    {
+        Find-Tshark
+        $tshark = (Get-Command tshark -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        # Strip "proto." from keys only; values such as "10.0.0.1" must stay intact
+        $keyPrefix = [regex]::new('(?m)^(\s*)"[\w-]+\.(?=[^"]*":)', 'Compiled')
+    }
 
     process
     {
-        $tshark_json = & tshark -T json --no-duplicate-keys --read-file "$Path"
+        # The child process does not share PowerShell's current location
+        $fullPath = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($Path)
 
-        # Clean up the json
-        $tshark_json = $tshark_json -replace '"\w+\.', '"'
+        # Shared by both tshark runs so they select and decode the same packets
+        $commonArgs = [System.Collections.Generic.List[string]]@('-r', $fullPath)
+        if ($DisplayFilter) { $commonArgs.AddRange([string[]]@('-Y', $DisplayFilter)) }
+        if ($First) { $commonArgs.AddRange([string[]]@('-c', $First)) }
+        foreach ($rule in $DecodeAs) { $commonArgs.AddRange([string[]]@('-d', $rule)) }
+        if ($TsharkArgument) { $commonArgs.AddRange($TsharkArgument) }
 
-        # Now parse the json and select important items
-        $tshark_json |
-            ConvertFrom-Json -Depth 100 |
-            Select-Object -ExpandProperty _source |
-            Select-Object -ExpandProperty layers |
-            ForEach-Object {
+        $jsonArgs = [System.Collections.Generic.List[string]]@('-T', 'json', '--no-duplicate-keys')
+        if ($Protocol)
+        {
+            $jsonFilter = (@('frame') + $Protocol | Select-Object -Unique) -join ' '
+            $jsonArgs.AddRange([string[]]@('-J', $jsonFilter))
+        }
+        $jsonArgs.AddRange($commonArgs)
+
+        # tshark's JSON omits Wireshark's summary columns, so a cheap fields run streams them alongside
+        $columnArgs = [System.Collections.Generic.List[string]]@('-T', 'fields', '-E', 'separator=/t', '-E', 'quote=n',
+            '-e', 'frame.number', '-e', '_ws.col.Source', '-e', '_ws.col.Destination',
+            '-e', '_ws.col.Protocol', '-e', 'frame.len', '-e', '_ws.col.Info')
+        $columnArgs.AddRange($commonArgs)
+
+        $procs = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+        try
+        {
+            $jsonProc = Start-TsharkProcess -Tshark $tshark -ArgumentList $jsonArgs
+            $procs.Add($jsonProc)
+            $columnProc = Start-TsharkProcess -Tshark $tshark -ArgumentList $columnArgs
+            $procs.Add($columnProc)
+
+            $stderr = $jsonProc.StandardError.ReadToEndAsync()
+            $null = $columnProc.StandardError.ReadToEndAsync()
+            $reader = $jsonProc.StandardOutput
+            $columnReader = $columnProc.StandardOutput
+            $packet = [System.Text.StringBuilder]::new()
+
+            # tshark pretty-prints each packet between "  {" and "  }," / "  }"
+            while ($null -ne ($line = $reader.ReadLine()))
+            {
+                if ($line -ceq '  {') { [void]$packet.Clear() }
+                [void]$packet.AppendLine($line)
+                if ($line -cne '  },' -and $line -cne '  }') { continue }
+
+                # Read the matching column line before any 'continue' so the two runs stay in step
+                $columns = if ($columnReader) { $columnReader.ReadLine() }
+
+                $json = $keyPrefix.Replace($packet.ToString().TrimEnd().TrimEnd(','), '$1"')
+                $parseError = $null
+                $parsed = [Microsoft.PowerShell.Commands.JsonObject]::ConvertFromJson($json, [ref]$parseError)
+                if ($parseError)
+                {
+                    $PSCmdlet.WriteError($parseError)
+                    continue
+                }
+
+                $layers = $parsed._source.layers
+                $frame = $layers.frame
+                $number = [int]$frame.number
+
+                $time = $null
+                if ($frame.time_epoch -match '^(\d+)(?:\.(\d+))?$')
+                {
+                    $ticks = [long]$Matches[1] * [TimeSpan]::TicksPerSecond
+                    if ($Matches[2]) { $ticks += [long]$Matches[2].PadRight(7, '0').Substring(0, 7) }
+                    $time = [DateTime]::UnixEpoch.AddTicks($ticks)
+                }
+
+                $highest = if ($frame.protocols) { ($frame.protocols -split ':')[-1] }
+                else { $layers.PSObject.Properties | Select-Object -Last 1 -ExpandProperty Name }
+
+                # Info may itself contain tabs, so cap the split at the 6 known columns
+                $col = if ($columns) { $columns.Split("`t", 6) }
+                if ($col -and $col.Count -eq 6 -and [int]$col[0] -ne $number)
+                {
+                    Write-Warning "${Path}: column output out of step with JSON at frame $number; dropping summary columns"
+                    $columnReader = $null
+                    $col = $null
+                }
+                $hasColumns = $col -and $col.Count -eq 6
+
                 [PSCustomObject]@{
-                    Data            = $_
-                    Time            = [DateTime]::ParseExact(($_.frame.time_utc -replace '\.(\d{7})\d+', '.$1'), "MMM dd, yyyy HH:mm:ss.fffffff 'UTC'", $null)
-                    HighestProtocol = $_.PSObject.Properties | Select-Object -Last 1 -ExpandProperty Name
+                    PSTypeName      = 'DotPcap.Packet'
+                    Number          = $number
+                    Time            = $time
+                    Source          = if ($hasColumns) { $col[1] }
+                    Destination     = if ($hasColumns) { $col[2] }
+                    Protocol        = if ($hasColumns) { $col[3] } else { $highest }
+                    Length          = [int]$frame.len
+                    Info            = if ($hasColumns) { $col[5] }
+                    HighestProtocol = $highest
+                    Data            = $layers
+                    Path            = $fullPath
                 }
             }
+
+            $jsonProc.WaitForExit()
+            if ($jsonProc.ExitCode -ne 0)
+            {
+                $message = $stderr.GetAwaiter().GetResult().Trim()
+                if ($message -match 'cut short')
+                {
+                    Write-Warning "${Path}: $message"
+                } else
+                {
+                    Write-Error "tshark exited with code $($jsonProc.ExitCode) reading ${Path}: $message"
+                }
+            }
+        } finally
+        {
+            # Runs on pipeline stop (e.g. Select-Object -First) so tshark never outlives us
+            foreach ($proc in $procs)
+            {
+                if (-not $proc.HasExited) { $proc.Kill($true) }
+                $proc.Dispose()
+            }
+        }
     }
+}
+
+function Start-TsharkProcess
+{
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)]
+        [string]$Tshark,
+
+        [Parameter(Mandatory)]
+        [string[]]$ArgumentList
+    )
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($Tshark)
+    foreach ($arg in $ArgumentList) { $psi.ArgumentList.Add($arg) }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    Write-Verbose "tshark $($ArgumentList -join ' ')"
+    [System.Diagnostics.Process]::Start($psi)
 }
 
 function Find-Tshark

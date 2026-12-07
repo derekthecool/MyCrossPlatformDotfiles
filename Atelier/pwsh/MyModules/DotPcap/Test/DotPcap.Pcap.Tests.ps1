@@ -23,6 +23,87 @@ AfterAll {
     Remove-Item -Recurse -Force $pcap_directory
 }
 
+Describe 'Read-Pcap' -Skip:([bool](!(Get-Command tshark -ErrorAction SilentlyContinue))) {
+    It 'Emits one object per packet' {
+        $packets = Read-Pcap -Path $pcap_dictionary['mqtt'].Path
+        $packets | Should -HaveCount 29
+        $packets.Number | Should -Be (1..29)
+        $packets.HighestProtocol | Should -Contain 'mqtt'
+    }
+
+    It 'Carries Wireshark summary columns' {
+        $packets = Read-Pcap -Path $pcap_dictionary['mqtt'].Path
+        $packets | ForEach-Object {
+            $_.Source | Should -Match '^\d+\.\d+\.\d+\.\d+$'
+            $_.Destination | Should -Match '^\d+\.\d+\.\d+\.\d+$'
+            $_.Info | Should -Not -BeNullOrEmpty
+            $_.Length | Should -BeGreaterThan 0
+        }
+        ($packets | Where-Object Protocol -EQ 'MQTT').Info | Should -Match 'Connect|Publish|Subscribe|Disconnect'
+    }
+
+    It 'Uses the DotPcap.Packet table view' {
+        $packet = Read-Pcap $pcap_dictionary['dns_1'].Path
+        $packet.PSObject.TypeNames | Should -Contain 'DotPcap.Packet'
+        ($packet | Out-String) | Should -Match 'Destination'
+    }
+
+    It '-First limits the packet count' {
+        Read-Pcap $pcap_dictionary['mqtt'].Path -First 3 | Should -HaveCount 3
+    }
+
+    It 'Stops tshark when the downstream pipeline stops' {
+        $before = @(Get-Process tshark -ErrorAction SilentlyContinue).Count
+        $pcap_dictionary['mqtt'].Path | Read-Pcap | Select-Object -First 1 | Should -HaveCount 1
+        @(Get-Process tshark -ErrorAction SilentlyContinue).Count | Should -BeLessOrEqual $before
+    }
+
+    It '-DisplayFilter is passed to tshark' {
+        $mqtt = Read-Pcap $pcap_dictionary['mqtt'].Path -DisplayFilter 'mqtt'
+        $mqtt.Count | Should -BeGreaterThan 0
+        $mqtt.Count | Should -BeLessThan 29
+        $mqtt | ForEach-Object { $_.Data.PSObject.Properties.Name | Should -Contain 'mqtt' }
+    }
+
+    It '-Protocol drops other protocols but keeps frame' {
+        $packet = Read-Pcap $pcap_dictionary['mqtt'].Path -Protocol ip -First 1
+        $packet.Time | Should -Not -BeNullOrEmpty
+        $packet.Data.ip.src | Should -Not -BeNullOrEmpty
+        $packet.Data.tcp.PSObject.Properties.Name | Should -Not -Contain 'srcport'
+    }
+
+    It 'Strips protocol prefixes from keys but not from values' {
+        $packet = Read-Pcap $pcap_dictionary['dns_1'].Path
+        $packet.Data.ip.src | Should -Match '^\d+\.\d+\.\d+\.\d+$'
+        $packet.Data.ip.dst | Should -Match '^\d+\.\d+\.\d+\.\d+$'
+    }
+
+    It 'Time is UTC and matches frame.time_epoch' {
+        $packet = Read-Pcap $pcap_dictionary['mqtt'].Path -First 1
+        $packet.Time.Kind | Should -Be 'Utc'
+        $epoch = [decimal]$packet.Data.frame.time_epoch
+        ($packet.Time - [DateTime]::UnixEpoch).TotalSeconds | Should -BeGreaterThan ($epoch - 0.000001)
+        ($packet.Time - [DateTime]::UnixEpoch).TotalSeconds | Should -BeLessThan ($epoch + 0.000001)
+    }
+
+    It 'Warns instead of throwing on a truncated final packet' {
+        $packets = Read-Pcap $pcap_dictionary['mqtt_chopped_final_packet'].Path -WarningVariable warnings -WarningAction SilentlyContinue
+        $packets.Count | Should -BeGreaterThan 0
+        $warnings | Should -Not -BeNullOrEmpty
+    }
+
+    It 'Accepts several paths from the pipeline' {
+        $paths = 'dns_1', 'dns_2', 'dns_3' | ForEach-Object { $pcap_dictionary[$_].Path }
+        $packets = $paths | Read-Pcap
+        $packets | Should -HaveCount 3
+        ($packets.Path | Sort-Object -Unique) | Should -HaveCount 3
+    }
+
+    It 'Accepts FileInfo objects from Get-ChildItem' {
+        Get-Item $pcap_dictionary['dns_1'].Path | Read-Pcap | Should -HaveCount 1
+    }
+}
+
 Describe 'Get-PcapSummary' -Skip:([bool](!(Get-Command tshark -ErrorAction SilentlyContinue))) {
     It 'Get-PcapSummary' {
         Get-PcapSummary -Path $pcap_dictionary['mqtt'].Path | Should -Not -BeNullOrEmpty
