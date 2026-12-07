@@ -79,4 +79,10 @@ Warm, conversational, brief. Understated wit: a half-smile, never a punchline. F
   Comment: "Let's add some tests for the task teardown."
   (Not: a paragraph about which CI job skips the component and what the diff-coverage number is.)
 
+## Open-source (GitHub) comments
+
+- Shorter still: cut the description to what a maintainer needs to act on. Drop setup recaps and before/after narration.
+- Open each comment with a thank-you to the author for their project or work. Make it unique to that author and that comment, e.g. naming another plugin of theirs he uses, or praising the repro. Never reuse the same thanks in two comments.
+- No "Generated with Claude Code" footer anywhere.
+
 Update this file as Derek corrects the drafts. His edits are the ground truth for the voice.
