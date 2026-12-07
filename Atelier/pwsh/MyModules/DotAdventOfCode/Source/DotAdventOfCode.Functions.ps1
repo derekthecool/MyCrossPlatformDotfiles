@@ -24,18 +24,18 @@ function Get-AdventOfCodeData
     $directory = [System.IO.Path]::GetDirectoryName($localFilePath)
     if (-not (Test-Path -Path $directory))
     {
-        Write-Host "Creating directory: $directory"
+        Write-Verbose "Creating directory: $directory"
         New-Item -ItemType Directory -Force -Path $directory
     }
 
     # If file exists, return the content, otherwise download the input
     if (Test-Path -Path $localFilePath)
     {
-        Write-Host "Reading input data from local file: $localFilePath"
+        Write-Verbose "Reading input data from local file: $localFilePath"
         return Get-Content -Path $localFilePath
     } else
     {
-        Write-Host "Downloading input data from: $baseUrl to $localFilePath"
+        Write-Verbose "Downloading input data from: $baseUrl to $localFilePath"
         try
         {
             # Make the web request to download the file
@@ -44,7 +44,7 @@ function Get-AdventOfCodeData
             # Save the content to the local file
             $response | Out-File -FilePath $localFilePath -Force
 
-            Write-Host "File downloaded successfully to: $localFilePath"
+            Write-Verbose "File downloaded successfully to: $localFilePath"
             return $response
         } catch
         {
